@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include "pico/stdlib.h"
 
-#define ENABLE_DEBUG_MODE 0
+#define ENABLE_DEBUG_MODE 1
 
 #define SPI_PORT spi0
 #define CSN 1
@@ -42,10 +42,15 @@
 // STATIC OBJECTS
 SemaphoreHandle_t spi_mtx;
 SemaphoreHandle_t dma_sema;
+SemaphoreHandle_t frame_ready_sema;
+
 TaskHandle_t spi_handle;
+
 BaseType_t xHigherPriorityTaskWoken;
+
 uint8_t frame_buf2[WIDTH][HEIGHT][BYTES_PER_PIXEL];
 uint8_t zero_buf[HEIGHT* BYTES_PER_PIXEL] = {0};
+
 int dma_tx_chan;
 int j = 0;
 int l = 0;
@@ -54,8 +59,8 @@ int l = 0;
 volatile float rot_x = 0.0f;
 volatile float rot_y = 0.0f;
 volatile float rot_z = 0.0f;
-volatile int8_t dir_x = 0;
-volatile int8_t dir_y = 0;
+volatile int8_t dir_x = 1;
+volatile int8_t dir_y = 1;;
 
 volatile uint32_t debug_frame_counter = 0;
 volatile float debug_current_angle_x = 0.0f;
@@ -114,15 +119,16 @@ int main() {
     gpio_setup();
     dma_init();
     spi_mtx = xSemaphoreCreateMutex();
+    frame_ready_sema = xSemaphoreCreateBinary(); 
 
     configASSERT(spi_mtx != NULL); // Confirm mutex memory is allocated
     int status;
     status = xTaskCreate(spi_task, "SPI_Task", 1024, NULL, 2, &spi_handle);
     configASSERT(status == pdPASS);
-    status = xTaskCreate(frame_buf_task, "Frame_task", 256, NULL, 1, NULL);
+    status = xTaskCreate(frame_buf_task, "Frame_task", 512, NULL, 1, NULL);
     configASSERT(status == pdPASS);
-    status = xTaskCreate(button_task, "ButtonTask", 256, NULL, 1, NULL);
-    configASSERT(status == pdPASS);
+    // status = xTaskCreate(button_task, "ButtonTask", 256, NULL, 1, NULL);
+    // configASSERT(status == pdPASS);
     #if ENABLE_DEBUG_MODE
         status = xTaskCreate(debug_diagnostic_task, "DebugTask", 512, NULL, 0, NULL);
         configASSERT(status == pdPASS);
@@ -144,8 +150,9 @@ void spi_task(void *pvParams) {
     }
     send_command(0x29);
     while (true) {
+        if (xSemaphoreTake(frame_ready_sema, portMAX_DELAY) == pdTRUE) {
         write_frame_buffer(frame_buf2);
-        taskYIELD();
+        }
     }
 }
 void frame_buf_task(void *pvParams){
@@ -201,6 +208,7 @@ void frame_buf_task(void *pvParams){
             point3d_t p2 = p_points[(p+4)%8];
             draw_line((point_t){p1.x,p1.y}, (point_t){p2.x,p2.y}, frame_buf2, offset);
         }
+        xSemaphoreGive(frame_ready_sema);
         vTaskDelay(pdMS_TO_TICKS(16));
     }
 }
