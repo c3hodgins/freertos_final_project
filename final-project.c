@@ -462,27 +462,79 @@ void draw_oscilloscope(void) {
 #define M_PI 3.14159265358979323846f
 #endif
 
-void draw_oscilloscope_hann(void) {
-    // 16-step beat pattern (Kick on 1,5,9,13; Snare on 5,13)
-    const uint8_t kick_steps[16]  = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
-    const uint8_t snare_steps[16] = {0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0};
+#define USE_HANN 1 // Set to 1 to apply Hann windowing, 0 for raw pass-through
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+// Generic waveform renderer: takes a 160-sample buffer, applies Hann window, and draws to dst
+void render_waveform_hann(const int8_t samples[WIDTH], uint8_t dst[WIDTH][HEIGHT][BYTES_PER_PIXEL]) {
     #if USE_HANN
-    // Precompute Hann window lookup table once before the RTOS loop
-    float hann_win[WIDTH];
-    for (int16_t sx = 0; sx < WIDTH; sx++) {
-        float u = (float)sx / (float)(WIDTH - 1);
-        hann_win[sx] = 0.5f * (1.0f - cosf(2.0f * M_PI * u));
+    static float hann_win[WIDTH];
+    static bool hann_ready = false;
+    if (!hann_ready) {
+        for (int16_t sx = 0; sx < WIDTH; sx++) {
+            float u = (float)sx / (float)(WIDTH - 1);
+            hann_win[sx] = 0.5f * (1.0f - cosf(2.0f * M_PI * u));
+        }
+        hann_ready = true;
     }
     #endif
 
-    uint32_t frame_tick = 0;
-    uint8_t step = 0;
+    bool clipped = false;
+    int8_t max_amp = 0;
+    int8_t prev_sig_y = 0;
 
-    // Live oscillator & envelope state
-    float wave_phase = 0.0f;
-    float kick_env = 0.0f;
-    float snare_env = 0.0f;
+    for (int16_t sx = 0; sx < WIDTH; sx++) {
+        float val = (float)samples[sx];
+
+        #if USE_HANN
+        val *= hann_win[sx];
+        #endif
+
+        int8_t sig_y = (int8_t)(-val); // Invert so positive audio goes UP
+
+        int8_t abs_y = (sig_y < 0) ? -sig_y : sig_y;
+        if (abs_y > max_amp) max_amp = abs_y;
+
+        if (sig_y <= -55 || sig_y >= 55) clipped = true;
+        if (sig_y < -55) sig_y = -55;
+        if (sig_y >  55) sig_y =  55;
+
+        int8_t x = (int8_t)(sx - 80);
+
+        if (sx > 0) {
+            draw_line((point_t){(int8_t)(x - 1), prev_sig_y}, (point_t){x, sig_y}, dst, COL_TRACE);
+        }
+
+        prev_sig_y = sig_y;
+    }
+
+    // Derive HUD trigger badge from slice peak energy and draw HUD overlay
+    trig_mode_t mode = (max_amp >= 45) ? TRIG_PEAK :
+                       (max_amp >  4)  ? TRIG_LOCK : TRIG_AUTO;
+
+    draw_synth_hud(mode, clipped, dst);
+}
+
+// Copies the newest 160 samples from a power-of-2 circular buffer into out_slice
+void read_ring_slice(const volatile int8_t *ring, uint16_t head_idx, int8_t out_slice[WIDTH]) {
+    uint16_t start = (head_idx - WIDTH) & (RING_SIZE - 1);
+    for (int16_t sx = 0; sx < WIDTH; sx++) {
+        out_slice[sx] = ring[(start + sx) & (RING_SIZE - 1)];
+    }
+}
+
+void capture_random_160_samples(int8_t out_slice[WIDTH]) {
+    for (int16_t i = 0; i < WIDTH; i++) {
+        // Uniform random values in [-50, +50]
+        out_slice[i] = (int8_t)((rand() % 101) - 50);
+    }
+}
+
+void draw_oscilloscope_hann(void) {
+    int8_t sample_slice[WIDTH];
 
     while (true) {
         if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
@@ -493,80 +545,14 @@ void draw_oscilloscope_hann(void) {
                 debug_frame_counter++;
             #endif
 
-            // --- A. TIMING & SEQUENCER CLOCK ---
-            // At ~58 FPS (~17.2 ms/frame), 8 frames per 16th-note step ≈ 138 ms/step (~109 BPM)
-            if ((frame_tick % 8) == 0) {
-                if (kick_steps[step])  kick_env = 1.0f;
-                if (snare_steps[step]) snare_env = 1.0f;
-                step = (step + 1) & 15;
-            }
-            frame_tick++;
+            capture_random_160_samples(sample_slice);
 
-            // Per-frame exponential decay
-            kick_env  *= 0.89f;
-            snare_env *= 0.80f;
-
-            // Advance internal wave phase
-            wave_phase += 0.42f;
-            if (wave_phase > 2.0f * M_PI) wave_phase -= 2.0f * M_PI;
-
-            // Derive HUD trigger badge state from active drum envelopes
-            trig_mode_t mode = (snare_env > 0.30f) ? TRIG_PEAK :
-                               (kick_env  > 0.15f) ? TRIG_LOCK : TRIG_AUTO;
-            bool clipped = false;
-
-            // Zero-DC idle gate: completely flat at y = 0 when envelopes drop below threshold
-            float combined_env = kick_env + (0.45f * snare_env);
-            float vca_gain = (combined_env < 0.01f) ? 0.0f : combined_env;
-            if (vca_gain > 1.25f) vca_gain = 1.25f;
-
-            // --- B. SIGNAL MIXING ---
-            int8_t prev_sig_y = 0;
-
-            for (int16_t sx = 0; sx < WIDTH; sx++) {
-                float u = (float)sx / (float)(WIDTH - 1);
-
-                int8_t sig_y = 0;
-                if (vca_gain > 0.0f) {
-                    // Fundamental wave (3.5 cycles across screen) + 3rd harmonic overtone
-                    float fundamental = sinf((u * 7.0f * M_PI) + wave_phase);
-                    float harmonic    = 0.30f * sinf((u * 21.0f * M_PI) - (wave_phase * 1.5f)) * kick_env;
-
-                    // High-frequency snare snap/grit scaled by snare envelope
-                    float grit = (snare_env > 0.25f)
-                                 ? (((float)((rand() % 31) - 15) / 100.0f) * snare_env)
-                                 : 0.0f;
-
-                    float mixed = ((fundamental + harmonic) * vca_gain) + grit;
-
-                    #if USE_HANN
-                    mixed *= hann_win[sx];
-                    #endif
-
-                    // Soft-clip saturation
-                    if (mixed > 1.0f)  mixed = 1.0f - 0.15f * (mixed - 1.0f);
-                    if (mixed < -1.0f) mixed = -1.0f - 0.15f * (mixed + 1.0f);
-
-                    sig_y = (int8_t)(-48.0f * mixed);
-                    if (sig_y <= -55 || sig_y >= 55) clipped = true;
-                    if (sig_y < -55) sig_y = -55;
-                    if (sig_y >  55) sig_y =  55;
-                }
-
-                int8_t x = (int8_t)(sx - 80);
-
-                if (sx > 0) {
-                    draw_line((point_t){(int8_t)(x - 1), prev_sig_y}, (point_t){x, sig_y}, dst, COL_TRACE);
-                }
-
-                prev_sig_y = sig_y;
-            }
-
-            // --- C. SYNTH HUD (Crosshair, Target Diamond, Trigger Pill, Clip Rails) ---
-            draw_synth_hud(mode, clipped, dst);
+            // 3. Apply Hann window & draw waveform + HUD onto back_buf
+            render_waveform_hann(sample_slice, dst);
         }
     }
 }
+
 
 void draw_oscilloscope_synth(void) {
     // 16-step beat pattern (Kick on 1,5,9,13; Snare on 5,13)
@@ -665,127 +651,6 @@ void draw_oscilloscope_synth(void) {
 
             // --- C. SYNTH HUD (Crosshair, Target Diamond, Trigger Pill, Clip Rails) ---
             draw_synth_hud(mode, clipped, dst);
-        }
-    }
-}
-
-// Renders 1 exact phase-locked cycle across all 160 pixels (zero horizontal drift)
-void draw_single_cycle_scope(void) {
-    const float sample_rate = 48000.0f;
-    float freq_hz = 110.0f; // Fundamental pitch (can sweep across octaves!)
-    float morph = 0.0f;
-
-    while (true) {
-        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
-            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] = (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
-            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
-
-            #if ENABLE_DEBUG_MODE
-                debug_frame_counter++;
-            #endif
-
-            // Sweep pitch (80 Hz -> 440 Hz) and wavefold morph to demonstrate phase lock
-            morph += 0.04f;
-            freq_hz = 220.0f + 140.0f * sinf(morph * 0.35f);
-            float fold_drive = 1.0f + 1.8f * (0.5f + 0.5f * sinf(morph));
-
-            // Center crosshair axes (inflection pinned at x = 0)
-            draw_line((point_t){0, -64}, (point_t){0, 63}, dst, COL_AXIS);
-            draw_line((point_t){-80, 0}, (point_t){79, 0}, dst, COL_AXIS);
-
-            int8_t prev_y = 0;
-            for (int16_t sx = 0; sx < WIDTH; sx++) {
-                // Normalized phase across 1 exact cycle: -0.5 -> +0.5 (rising zero-crossing at center x = 0)
-                float phase = ((float)sx / (float)WIDTH) - 0.5f;
-                float rad = phase * 6.2831853f;
-
-                // Example wave: fundamental sine morphing into wavefolded harmonic
-                float raw = sinf(rad) * fold_drive;
-                // Wavefolder reflection at +/- 1.0
-                if (raw > 1.0f)  raw = 2.0f - raw;
-                if (raw < -1.0f) raw = -2.0f - raw;
-
-                int8_t y = (int8_t)(-46.0f * raw);
-                if (y < -55) y = -55;
-                if (y >  55) y =  55;
-
-                int8_t x = (int8_t)(sx - 80);
-                if (sx > 0) {
-                    draw_line((point_t){(int8_t)(x - 1), prev_y}, (point_t){x, y}, dst, COL_TRACE);
-                }
-                prev_y = y;
-            }
-        }
-    }
-}
-
-void draw_drum_sampler(void) {
-    if (!drum_table_ready) {
-        init_drum_wavetable();
-    }
-
-    // 1. Pre-compute 160 min/max peak columns across the entire drum sample buffer
-    int8_t col_min[WIDTH];
-    int8_t col_max[WIDTH];
-    const uint16_t samples_per_px = DRUM_LEN / WIDTH; // 1536 / 160 = 9 samples per column
-
-    for (int16_t sx = 0; sx < WIDTH; sx++) {
-        uint16_t start = sx * samples_per_px;
-        int8_t cmin = 0;
-        int8_t cmax = 0;
-
-        for (uint16_t k = 0; k < samples_per_px; k++) {
-            uint16_t idx = start + k;
-            if (idx < DRUM_LEN) {
-                int8_t v = drum_wavetable[idx];
-                if (v < cmin) cmin = v;
-                if (v > cmax) cmax = v;
-            }
-        }
-        col_min[sx] = cmin;
-        col_max[sx] = cmax;
-    }
-
-    uint16_t playhead_sample = 0;
-
-    while (true) {
-        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
-            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] = (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
-            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
-
-            #if ENABLE_DEBUG_MODE
-                debug_frame_counter++;
-            #endif
-
-            // Advance playhead across the drum sample (64 samples/frame = ~152 BPM)
-            playhead_sample += 64;
-            if (playhead_sample >= DRUM_LEN) {
-                playhead_sample = 0;
-            }
-            int16_t playhead_sx = (playhead_sample * WIDTH) / DRUM_LEN;
-
-            // 2. Subtle center 0V axis & top/bottom headroom rails
-            draw_line((point_t){-80, 0}, (point_t){79, 0}, dst, COL_AXIS);
-            draw_line((point_t){-80, -55}, (point_t){79, -55}, dst, COL_GRID);
-            draw_line((point_t){-80,  55}, (point_t){79,  55}, dst, COL_GRID);
-
-            // 3. Draw the full attack-and-decay drum silhouette across all 160 columns
-            for (int16_t sx = 0; sx < WIDTH; sx++) {
-                int8_t x = (int8_t)(sx - 80);
-                int8_t y_top = -col_max[sx]; // Positive peak goes UP
-                int8_t y_bot = -col_min[sx]; // Negative peak goes DOWN
-
-                if (y_top < -55) y_top = -55;
-                if (y_bot >  55) y_bot =  55;
-
-                // Highlight already-played portion in bright cyan, upcoming portion in dim slate
-                uint16_t bar_col = (sx <= playhead_sx) ? COL_TRACE : COL_GLOW;
-                draw_line((point_t){x, y_top}, (point_t){x, y_bot}, dst, bar_col);
-            }
-
-            // 4. Draw crisp vertical playhead sweep cursor
-            int8_t px = (int8_t)(playhead_sx - 80);
-            draw_line((point_t){px, -54}, (point_t){px, 54}, dst, COL_LOCK);
         }
     }
 }
