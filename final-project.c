@@ -150,15 +150,12 @@ void spi_task(void *pvParams) {
     send_command(0x29);
 
     while (true) {
-        // 1. Swap front and back buffer pointers
         frame_buf_ptr_t temp = front_buf;
         front_buf = back_buf;
         back_buf = temp;
 
-        // 2. Wake frame_buf_task to draw the next cube frame into back_buf during DMA
         xSemaphoreGive(can_draw_sema);
 
-        // 3. Stream the completed front_buf out over SPI0 DMA
         write_frame_buffer((uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])front_buf);
     }
 }
