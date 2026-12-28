@@ -107,6 +107,9 @@ point3d_t rotate3d_x(point3d_t p3, float theta);
 point3d_t rotate3d_y(point3d_t p3, float theta);
 point3d_t rotate3d_z(point3d_t p3, float theta);
 
+// ANIMATIONS
+void draw_cube(void);
+
 // MAIN FUNC
 int main(void) {
     stdio_init_all();
@@ -161,7 +164,14 @@ void spi_task(void *pvParams) {
 }
 
 void frame_buf_task(void *pvParams) {
+    draw_cube();
+}
+
+void draw_cube(void){
     uint16_t offset = 0xb1fd;
+    #define COL_RED    0xF800
+    #define COL_YELLOW 0xFFE0
+    #define COL_BLUE   0x001F
     static float local_rot_x = 0.0f;
     static float local_rot_y = 0.0f;
 
@@ -204,17 +214,17 @@ void frame_buf_task(void *pvParams) {
             for (int p = 0; p < 4; p++) {
                 point3d_t p1 = p_points[p];
                 point3d_t p2 = p_points[(p + 1) % 4];
-                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, offset);
+                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, COL_RED);
             }
             for (int p = 0; p < 4; p++) {
                 point3d_t p1 = p_points[p + 4];
                 point3d_t p2 = p_points[(p + 1) % 4 + 4];
-                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, offset);
+                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, COL_YELLOW);
             }
             for (int p = 0; p < 4; p++) {
                 point3d_t p1 = p_points[p];
                 point3d_t p2 = p_points[(p + 4) % 8];
-                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, offset);
+                draw_line((point_t){p1.x, p1.y}, (point_t){p2.x, p2.y}, dst, COL_BLUE);
             }
         }
     }
