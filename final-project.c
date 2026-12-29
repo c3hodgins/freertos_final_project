@@ -8,24 +8,14 @@
 #include "task.h"
 #include "math.h"
 #include "semphr.h"
+#include "hardware/adc.h"
 
+// CONFIG MACROS
 #define ENABLE_DEBUG_MODE 1
-
-#define SPI_PORT spi0
-#define CSN 1
-#define SCK 2
-#define MOSI 3
-#define DC 12
-#define RESET 13
-
-#define HEIGHT 128
-#define WIDTH 160
-#define BYTES_PER_PIXEL 2
-
+#define USE_HANN 0
 #if ENABLE_DEBUG_MODE
     #define NDEBUG
 #endif
-
 #if defined(NDEBUG)
     #define configASSERT( x ) ((void)0)
 #else
@@ -37,6 +27,31 @@
         }
 #endif
 
+// IO MACROS
+#define SPI_PORT spi0
+#define CSN 1
+#define SCK 2
+#define MOSI 3
+#define DC 12
+#define RESET 13
+
+#define ADC_PIN 26        // GPIO 26 = ADC0
+#define ADC_CHANNEL 0
+
+// NUM MACROS
+#define SAMPLE_RATE 44100 // Target Hz
+
+// SCREEN MACROS
+#define HEIGHT 128
+#define WIDTH 160
+#define BYTES_PER_PIXEL 2
+#define WINDOW_SIZE 160
+
+// ADC MACROS
+#define ADC_RING_BITS 10  // 512 * sizeof(uint16_t) = 1024 bytes
+#define ADC_RING_SIZE (1 << (ADC_RING_BITS - 1))
+#define DRUM_BUFFER_SIZE SAMPLE_RATE*2
+
 // DOUBLE BUFFER & SYNC OBJECTS
 typedef uint8_t (*frame_buf_ptr_t)[HEIGHT][BYTES_PER_PIXEL];
 
@@ -45,15 +60,15 @@ static uint8_t buf_b[WIDTH][HEIGHT][BYTES_PER_PIXEL];
 volatile frame_buf_ptr_t front_buf = buf_a; // Read by SPI DMA
 volatile frame_buf_ptr_t back_buf  = buf_b; // Written by frame_buf_task
 
+//FREERTOS OBJECTS
 SemaphoreHandle_t spi_mtx;
 SemaphoreHandle_t dma_sema;
 SemaphoreHandle_t can_draw_sema;
-
 TaskHandle_t spi_handle;
 BaseType_t xHigherPriorityTaskWoken;
 
 uint8_t zero_buf[HEIGHT * BYTES_PER_PIXEL] = {0};
-int dma_tx_chan;
+int spi_dma_chan;
 
 // Rotation Variables
 volatile float rot_x = 0.0f;
@@ -79,16 +94,22 @@ volatile float debug_current_angle_y = 0.0f;
 #define COL_AUTO  0x7BEF // Gray auto/free-run indicator
 #define COL_CLIP  0xF800 // Red headroom clip bar
 
-volatile int8_t audio_ring[RING_SIZE]; // Signed samples (-56 to +56 fit inside HUD)
-volatile uint16_t ring_write_idx = 0;
-
 typedef enum {
     TRIG_LOCK = 0,
     TRIG_PEAK = 1,
     TRIG_AUTO = 2
 } trig_mode_t;
 
-// LINEAR ALGEBRA STRUCTS
+volatile int8_t audio_ring[RING_SIZE]; // Signed samples (-56 to +56 fit inside HUD)
+volatile uint16_t ring_write_idx = 0;
+
+// DMA ring addressing requires alignment to the ring's byte size.
+uint16_t adc_ring[ADC_RING_SIZE] __attribute__((aligned(1 << ADC_RING_BITS)));
+static int adc_dma_chan;
+float average = 0;
+#define DRUM_BUFFER_SIZE (SAMPLE_RATE * 2)
+int8_t drum_buffer[DRUM_BUFFER_SIZE];// LINEAR ALGEBRA STRUCTS
+
 typedef struct {
     int8_t x;
     int8_t y;
@@ -107,7 +128,10 @@ void button_task(void *pvParams);
 #if ENABLE_DEBUG_MODE
 void debug_diagnostic_task(void *pvParams);
 #endif
-void __isr dma_callback(void);
+
+// INTERRUPT CALLBACKS
+void __isr spi_dma_callback(void);
+void __isr adc_dma_callback(void);
 
 // SPI DISPLAY HELPERS
 void send_command(uint8_t cmd);
@@ -116,8 +140,10 @@ void write_frame_buffer(uint8_t frame_buffer[WIDTH][HEIGHT][BYTES_PER_PIXEL]);
 void set_address_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 
 // SETUP FUNCTIONS
-void dma_init(void);
+void spi_dma_init(void);
 void gpio_setup(void);
+void adc_dma_init(void);
+void drum_buffer_init(void);
 
 // BASIC DRAWING FUNCTIONS
 void draw_pixel(point_t point, uint16_t val, uint8_t dst_buf[WIDTH][HEIGHT][BYTES_PER_PIXEL]);
@@ -130,12 +156,22 @@ point3d_t rotate3d_z(point3d_t p3, float theta);
 
 // ANIMATIONS
 void draw_cube(void);
+static void draw_synth_hud(trig_mode_t mode, bool clipped, uint8_t dst_buf[WIDTH][HEIGHT][BYTES_PER_PIXEL]);
+void render_waveform_hann(const int8_t samples[WIDTH], uint8_t dst[WIDTH][HEIGHT][BYTES_PER_PIXEL]);
+void draw_oscilloscope_hann(void);
+
+// DATA FUNCS
+void read_adc_ring_slice(int8_t out_slice[WINDOW_SIZE]);
+void read_drum_slice(int8_t out_slice[WINDOW_SIZE]);
+void capture_random_160_samples(int8_t out_slice[WIDTH]);
 
 // MAIN FUNC
 int main(void) {
     stdio_init_all();
     gpio_setup();
-    dma_init();
+    spi_dma_init();
+    adc_dma_init();
+    drum_buffer_init();
 
     spi_mtx = xSemaphoreCreateMutex();
     can_draw_sema = xSemaphoreCreateBinary();
@@ -147,9 +183,6 @@ int main(void) {
 
     status = xTaskCreate(frame_buf_task, "Frame_task", 512, NULL, 1, NULL);
     configASSERT(status == pdPASS);
-
-    // status = xTaskCreate(button_task, "ButtonTask", 256, NULL, 1, NULL);
-    // configASSERT(status == pdPASS);
 
     #if ENABLE_DEBUG_MODE
         status = xTaskCreate(debug_diagnostic_task, "DebugTask", 512, NULL, 0, NULL);
@@ -183,10 +216,37 @@ void spi_task(void *pvParams) {
         write_frame_buffer((uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])front_buf);
     }
 }
-
 void frame_buf_task(void *pvParams) {
     draw_oscilloscope_hann();
 }
+#if ENABLE_DEBUG_MODE
+    void debug_diagnostic_task(void *pvParams) {
+    absolute_time_t last_log_time = get_absolute_time();
+    uint32_t last_frames = debug_frame_counter;
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        absolute_time_t now = get_absolute_time();
+        int64_t elapsed_us = absolute_time_diff_us(last_log_time, now);
+        last_log_time = now;
+
+        uint32_t current_frames = debug_frame_counter;
+        uint32_t frames_drawn = current_frames - last_frames;
+        last_frames = current_frames;
+
+        double elapsed_seconds = (double)elapsed_us / 1000000.0;
+        float precise_fps = (elapsed_seconds > 0.0) ? (float)((double)frames_drawn / elapsed_seconds) : 0.0f;
+        size_t free_heap = xPortGetFreeHeapSize();
+
+        printf("\n--- RP2350 SYSTEM DIAGNOSTICS ---\n");
+        printf("Performance Metrics  : %.2f FPS (Actual Window: %.3f sec)\n", precise_fps, (float)elapsed_seconds);
+        printf("Free Memory Heap     : %u Bytes\n", free_heap);
+        printf("Current Angular State: X: %.2f rad | Y: %.2f rad\n", debug_current_angle_x, debug_current_angle_y);
+        printf("Hardware Input Vector: DirX: %d | DirY: %d\n", dir_x, dir_y);
+        printf("Average window value: %f", average);
+    }
+}
+#endif
 
 // ANIMATION FUNCS
 void draw_cube(void){
@@ -251,145 +311,6 @@ void draw_cube(void){
         }
     }
 }
-
-    //SIN WAVE
-static void push_sine_samples(uint32_t frame_num) {
-    static float phase = 0.0f;
-    // Gently sweep frequency so you can see the trigger lock hold the inflection steady
-    float freq_step = 0.14f + 0.05f * sinf((float)frame_num * 0.02f);
-
-    for (int i = 0; i < 64; i++) {
-        float val = 44.0f * sinf(phase);
-        audio_ring[ring_write_idx] = (int8_t)val;
-        ring_write_idx = (ring_write_idx + 1) & (RING_SIZE - 1);
-
-        phase += freq_step;
-        if (phase > 6.2831853f) phase -= 6.2831853f;
-    }
-}
-    //DRUM WAVE
-#define DRUM_LEN 1536 // 24 frames at 64 samples/frame (~0.39s cycle = ~152 BPM at 61 FPS)
-static int8_t drum_wavetable[DRUM_LEN];
-static bool drum_table_ready = false;
-
-static void init_drum_wavetable(void) {
-    float phase = 0.0f;
-    const int active_len = 650; // Fast ~10-frame decay (~165 ms)
-
-    for (int i = 0; i < DRUM_LEN; i++) {
-        if (i < active_len) {
-            float u = (float)i / (float)active_len;
-
-            // Steep exponential dampening for a tight, punchy cutoff
-            float env = expf(-8.5f * u);
-
-            // Fast pitch drop from snappy high-mid (0.68 rad) down to punchy low (0.14 rad)
-            float pitch_env = expf(-18.0f * u);
-            float freq = 0.14f + 0.54f * pitch_env;
-            phase += freq;
-
-            // Gritty transient noise burst over the first 75 samples
-            float grit = (i < 75) ? ((float)((rand() % 57) - 28) * (1.0f - (float)i / 75.0f)) : 0.0f;
-
-            // Overdrive the core sine (2.2x gain) so the attack hard-clips into a crunchy square-ish wave
-            float raw = (115.0f * env * sinf(phase)) + grit;
-
-            // Subtle bit-crush step quantization (steps of 4) for extra digital crunch
-            int16_t quantized = ((int16_t)raw / 4) * 4;
-
-            // Hard clip at +/-54 so it stays just inside the +/-55 HUD rails
-            if (quantized > 54) quantized = 54;
-            if (quantized < -54) quantized = -54;
-
-            drum_wavetable[i] = (int8_t)quantized;
-        } else {
-            // Crisp inter-beat silence (samples 650–1535)
-            drum_wavetable[i] = 0;
-        }
-    }
-    drum_table_ready = true;
-}
-
-static void push_drum_samples(void) {
-    static uint16_t read_cursor = 0;
-
-    if (!drum_table_ready) {
-        init_drum_wavetable();
-    }
-
-    // 64 samples/frame -> 24 frames per beat (~152 BPM)
-    for (int i = 0; i < 64; i++) {
-        audio_ring[ring_write_idx] = drum_wavetable[read_cursor];
-        ring_write_idx = (ring_write_idx + 1) & (RING_SIZE - 1);
-
-        read_cursor++;
-        if (read_cursor >= DRUM_LEN) {
-            read_cursor = 0;
-        }
-    }
-}
-
-static uint16_t find_trigger_index(uint16_t head, trig_mode_t *mode_out) {
-    // Search up to head - 40 so new hits don't sneak across half the screen before locking
-    uint16_t search_len = 200;
-    uint16_t start = (head - 240) & (RING_SIZE - 1);
-
-    int8_t max_val = -128;
-    uint16_t max_idx = (head - 80) & (RING_SIZE - 1);
-    uint8_t quiet_count = 0;
-
-    for (uint16_t i = 0; i < search_len; i++) {
-        uint16_t idx  = (start + i) & (RING_SIZE - 1);
-        uint16_t prev = (idx - 1) & (RING_SIZE - 1);
-        uint16_t next = (idx + 1) & (RING_SIZE - 1);
-
-        // 3-tap smoothed sidechain (filters out crunchy grit for rock-solid trigger lock)
-        int16_t f0 = (audio_ring[(prev - 1) & (RING_SIZE - 1)] + audio_ring[prev] + audio_ring[idx]) / 3;
-        int16_t f1 = (audio_ring[prev] + audio_ring[idx] + audio_ring[next]) / 3;
-
-        if (f1 > max_val) {
-            max_val = (int8_t)f1;
-            max_idx = idx;
-        }
-
-        // Track quiet stretch before a drum hit (detects clean transient onset)
-        if (abs(f0) < 6) {
-            if (quiet_count < 255) quiet_count++;
-        } else if (quiet_count >= 12 && f1 >= 12) {
-            // Transient attack emerging from silence -> lock exact impact onset!
-            *mode_out = TRIG_LOCK;
-            return idx;
-        } else if (abs(f0) > 18) {
-            quiet_count = 0;
-        }
-    }
-
-    // Continuous wave / decaying tail: lock on smoothed rising zero-crossing
-    bool armed = false;
-    for (uint16_t i = 0; i < 160; i++) {
-        uint16_t idx  = (start + i) & (RING_SIZE - 1);
-        uint16_t prev = (idx - 1) & (RING_SIZE - 1);
-        int16_t f0 = (audio_ring[(prev - 1) & (RING_SIZE - 1)] + audio_ring[prev] + audio_ring[idx]) / 3;
-        int16_t f1 = (audio_ring[prev] + audio_ring[idx] + audio_ring[(idx + 1) & (RING_SIZE - 1)]) / 3;
-
-        if (f0 < -6) armed = true;
-        if (armed && f0 <= 0 && f1 > 0) {
-            *mode_out = TRIG_LOCK;
-            return idx;
-        }
-    }
-
-    // Asymmetric crest fallback
-    if (max_val > 10) {
-        *mode_out = TRIG_PEAK;
-        return max_idx;
-    }
-
-    // Silence fallback
-    *mode_out = TRIG_AUTO;
-    return (head - 80) & (RING_SIZE - 1);
-}
-
 static void draw_synth_hud(trig_mode_t mode, bool clipped, uint8_t dst_buf[WIDTH][HEIGHT][BYTES_PER_PIXEL]) {
     // Center 0V axis & vertical trigger crosshair
     draw_line((point_t){-80, 0}, (point_t){79, 0}, dst_buf, COL_AXIS);
@@ -413,62 +334,6 @@ static void draw_synth_hud(trig_mode_t mode, bool clipped, uint8_t dst_buf[WIDTH
     draw_line((point_t){-80, -55}, (point_t){79, -55}, dst_buf, rail_col);
     draw_line((point_t){-80,  55}, (point_t){79,  55}, dst_buf, rail_col);
 }
-
-void draw_oscilloscope(void) {
-    uint32_t local_frame = 0;
-
-    while (true) {
-        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
-            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] = (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
-
-            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
-
-            push_drum_samples();
-
-            #if ENABLE_DEBUG_MODE
-                debug_frame_counter++;
-            #endif
-
-            trig_mode_t mode;
-            uint16_t trig_idx = find_trigger_index(ring_write_idx, &mode);
-            bool clipped = false;
-            int8_t prev_y = 0;
-
-            for (int16_t sx = 0; sx < WIDTH; sx++) {
-                uint16_t sample_idx = (trig_idx - 80 + sx) & (RING_SIZE - 1);
-                int8_t y = -audio_ring[sample_idx];
-
-                if (y <= -55 || y >= 55) clipped = true;
-                if (y < -55) y = -55;
-                if (y >  55) y =  55;
-
-                int8_t x = (int8_t)(sx - 80);
-
-                // Connected waveform trace only (vertical stem lines removed)
-                if (sx > 0) {
-                    draw_line((point_t){(int8_t)(x - 1), prev_y}, (point_t){x, y}, dst, COL_TRACE);
-                }
-                prev_y = y;
-            }
-
-            draw_synth_hud(mode, clipped, dst);
-        }
-    }
-}
-
-#define USE_HANN 1 // Set to 1 for Hann-windowed envelope, 0 for raw full-width signal
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846f
-#endif
-
-#define USE_HANN 1 // Set to 1 to apply Hann windowing, 0 for raw pass-through
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846f
-#endif
-
-// Generic waveform renderer: takes a 160-sample buffer, applies Hann window, and draws to dst
 void render_waveform_hann(const int8_t samples[WIDTH], uint8_t dst[WIDTH][HEIGHT][BYTES_PER_PIXEL]) {
     #if USE_HANN
     static float hann_win[WIDTH];
@@ -517,202 +382,90 @@ void render_waveform_hann(const int8_t samples[WIDTH], uint8_t dst[WIDTH][HEIGHT
 
     draw_synth_hud(mode, clipped, dst);
 }
+void draw_oscilloscope_hann(void) {
+    int8_t sample_slice[WIDTH];
+    while (true) {
 
-// Copies the newest 160 samples from a power-of-2 circular buffer into out_slice
-void read_ring_slice(const volatile int8_t *ring, uint16_t head_idx, int8_t out_slice[WIDTH]) {
-    uint16_t start = (head_idx - WIDTH) & (RING_SIZE - 1);
-    for (int16_t sx = 0; sx < WIDTH; sx++) {
-        out_slice[sx] = ring[(start + sx) & (RING_SIZE - 1)];
+        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
+
+            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] =
+                (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
+
+            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
+
+            read_adc_ring_slice(sample_slice);
+
+            render_waveform_hann(sample_slice, dst);
+        }
     }
 }
 
+void read_adc_ring_slice(int8_t out_slice[WINDOW_SIZE]) {
+    static float dc_estimate = 934.0f; //baseline estimate
+    uintptr_t write_addr = dma_channel_hw_addr(adc_dma_chan)->write_addr;
+    average = 0;
+
+    uint16_t head_idx = ((write_addr - (uintptr_t)adc_ring) / sizeof(uint16_t)) & (ADC_RING_SIZE - 1);
+    uint16_t start = (head_idx - WINDOW_SIZE) & (ADC_RING_SIZE - 1);
+
+    for (int i = 0; i < WINDOW_SIZE; i++) {
+        uint16_t raw =
+            adc_ring[(start + i) & (ADC_RING_SIZE - 1)];
+
+        average += raw;
+        dc_estimate += 0.001f * ((float)raw - dc_estimate);
+
+        // Remove estimated DC offset.
+        float centered = (float)raw - dc_estimate;
+
+        // Scale into display units.
+        float scaled = centered * 55.0f / 2048.0f;
+
+        if (scaled > 55.0f) scaled = 55.0f;
+        if (scaled < -55.0f) scaled = -55.0f;
+
+        out_slice[i] = (int8_t)scaled;
+    }
+
+    average /= WINDOW_SIZE;
+}
 void capture_random_160_samples(int8_t out_slice[WIDTH]) {
     for (int16_t i = 0; i < WIDTH; i++) {
         // Uniform random values in [-50, +50]
         out_slice[i] = (int8_t)((rand() % 101) - 50);
     }
 }
+void read_drum_slice(int8_t out_slice[WINDOW_SIZE]) {
 
-void draw_oscilloscope_hann(void) {
-    int8_t sample_slice[WIDTH];
+    static uint16_t read_index = 0;
 
-    while (true) {
-        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
-            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] = (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
-            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
+    for (int i = 0; i < WINDOW_SIZE; i++) {
 
-            #if ENABLE_DEBUG_MODE
-                debug_frame_counter++;
-            #endif
+        out_slice[i] = drum_buffer[read_index];
 
-            capture_random_160_samples(sample_slice);
-
-            // 3. Apply Hann window & draw waveform + HUD onto back_buf
-            render_waveform_hann(sample_slice, dst);
-        }
+        read_index = (read_index + 1) % DRUM_BUFFER_SIZE;
     }
 }
-
-
-void draw_oscilloscope_synth(void) {
-    // 16-step beat pattern (Kick on 1,5,9,13; Snare on 5,13)
-    const uint8_t kick_steps[16]  = {1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0};
-    const uint8_t snare_steps[16] = {0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0};
-
-    uint32_t frame_tick = 0;
-    uint8_t step = 0;
-
-    // Live oscillator & envelope state
-    float scroll_phase = 0.0f; // Drives horizontal wave motion across frames
-    float kick_env = 0.0f;     // Sub-bass VCA envelope (0.0 -> 1.0)
-    float snare_env = 0.0f;    // High-frequency transient/ripple envelope (0.0 -> 1.0)
-
-    while (true) {
-        if (xSemaphoreTake(can_draw_sema, portMAX_DELAY) == pdTRUE) {
-            uint8_t (*dst)[HEIGHT][BYTES_PER_PIXEL] = (uint8_t (*)[HEIGHT][BYTES_PER_PIXEL])back_buf;
-            memset(dst, 0, HEIGHT * WIDTH * BYTES_PER_PIXEL);
-
-            #if ENABLE_DEBUG_MODE
-                debug_frame_counter++;
-            #endif
-
-            // --- A. TIMING & SEQUENCER CLOCK ---
-            // At ~58 FPS (~17.2 ms/frame), 8 frames per 16th-note step ≈ 138 ms/step (~109 BPM)
-            if ((frame_tick % 8) == 0) {
-                if (kick_steps[step])  kick_env = 1.0f;
-                if (snare_steps[step]) snare_env = 1.0f;
-                step = (step + 1) & 15;
-            }
-            frame_tick++;
-
-            // Per-frame exponential decay (~220 ms kick decay, ~120 ms snare decay)
-            kick_env  *= 0.90f;
-            snare_env *= 0.82f;
-
-            // Advance horizontal phase each frame so the sawtooth flows smoothly left-to-right
-            scroll_phase -= 0.035f;
-            if (scroll_phase < 0.0f) scroll_phase += 1.0f;
-
-            // Derive HUD trigger badge state from active drum envelopes
-            trig_mode_t mode = (snare_env > 0.30f) ? TRIG_PEAK :
-                               (kick_env  > 0.15f) ? TRIG_LOCK : TRIG_AUTO;
-            bool clipped = false;
-
-            // --- B. SIGNAL MIXING ACROSS 160 PIXELS ---
-            int8_t prev_ref_y = 0;
-            int8_t prev_sig_y = 0;
-
-            for (int16_t sx = 0; sx < WIDTH; sx++) {
-                float u = (float)sx / (float)WIDTH; // Screen X normalized: 0.0 -> 1.0
-
-                // 1. Carrier Phase: 2.5 sawtooth cycles across screen + continuous scroll offset
-                float cycles = (u * 2.5f) + scroll_phase;
-                float frac = cycles - floorf(cycles); // Wraps cleanly 0.0 -> 1.0 every cycle
-
-                // Curved synth sawtooth (-1.0 to +1.0)
-                float saw = (2.0f * sqrtf(frac)) - 1.0f;
-
-                // Ghost reference curve (unmodulated carrier at fixed 55% height)
-                int8_t ref_y = (int8_t)(-24.0f * saw);
-
-                // 2. Drum VCA Gain + Drive Modulation
-                float vca_gain = 0.22f + (0.78f * kick_env) + (0.35f * snare_env);
-                if (vca_gain > 1.25f) vca_gain = 1.25f;
-
-                // 3. Harmonic Ripple (FM/additive overtone riding on the sawtooth slope)
-                float ripple = 0.24f * sinf(cycles * 25.1327f); // 4x harmonic locked to saw phase
-
-                // 4. Snare Grit (high-frequency noise burst during snare attack)
-                float grit = (snare_env > 0.30f)
-                             ? (((float)((rand() % 25) - 12) / 100.0f) * snare_env)
-                             : 0.0f;
-
-                // Mix carrier + harmonic ripple + transient grit, then scale by VCA envelope
-                float mixed = ((saw + ripple) * vca_gain) + grit;
-
-                // Soft-clip / overdrive saturation (simulates synth Drive knob)
-                if (mixed > 1.0f)  mixed = 1.0f - 0.15f * (mixed - 1.0f);
-                if (mixed < -1.0f) mixed = -1.0f - 0.15f * (mixed + 1.0f);
-
-                int8_t sig_y = (int8_t)(-44.0f * mixed);
-                if (sig_y <= -55 || sig_y >= 55) clipped = true;
-                if (sig_y < -55) sig_y = -55;
-                if (sig_y >  55) sig_y =  55;
-
-                int8_t x = (int8_t)(sx - 80);
-
-                if (sx > 0) {
-                    draw_line((point_t){(int8_t)(x - 1), prev_sig_y}, (point_t){x, sig_y}, dst, COL_TRACE);
-                }
-
-                prev_ref_y = ref_y;
-                prev_sig_y = sig_y;
-            }
-
-            // --- C. SYNTH HUD (Crosshair, Target Diamond, Trigger Pill, Clip Rails) ---
-            draw_synth_hud(mode, clipped, dst);
-        }
-    }
-}
-
-void button_task(void *pvParams) {
-    const uint button_pins[] = {21, 22, 26, 27};
-    for (int i = 0; i < 4; i++) {
-        gpio_init(button_pins[i]);
-        gpio_set_dir(button_pins[i], GPIO_IN);
-        gpio_pull_up(button_pins[i]);
-    }
-
-    while (true) {
-        if (!gpio_get(21))      dir_x = 1;
-        else if (!gpio_get(27)) dir_x = -1;
-        else                    dir_x = 0;
-
-        if (!gpio_get(22))      dir_y = 1;
-        else if (!gpio_get(26)) dir_y = -1;
-        else                    dir_y = 0;
-
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-}
-
-#if ENABLE_DEBUG_MODE
-void debug_diagnostic_task(void *pvParams) {
-    absolute_time_t last_log_time = get_absolute_time();
-    uint32_t last_frames = debug_frame_counter;
-
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        absolute_time_t now = get_absolute_time();
-        int64_t elapsed_us = absolute_time_diff_us(last_log_time, now);
-        last_log_time = now;
-
-        uint32_t current_frames = debug_frame_counter;
-        uint32_t frames_drawn = current_frames - last_frames;
-        last_frames = current_frames;
-
-        double elapsed_seconds = (double)elapsed_us / 1000000.0;
-        float precise_fps = (elapsed_seconds > 0.0) ? (float)((double)frames_drawn / elapsed_seconds) : 0.0f;
-        size_t free_heap = xPortGetFreeHeapSize();
-
-        printf("\n--- RP2350 SYSTEM DIAGNOSTICS ---\n");
-        printf("Performance Metrics  : %.2f FPS (Actual Window: %.3f sec)\n", precise_fps, (float)elapsed_seconds);
-        printf("Free Memory Heap     : %u Bytes\n", free_heap);
-        printf("Current Angular State: X: %.2f rad | Y: %.2f rad\n", debug_current_angle_x, debug_current_angle_y);
-        printf("Hardware Input Vector: DirX: %d | DirY: %d\n", dir_x, dir_y);
-    }
-}
-#endif
-
 // ISR FUNCS
-void __isr dma_callback(void) {
-    dma_hw->ints0 = 1 << dma_tx_chan;
+void __isr spi_dma_callback(void) {
+    dma_hw->ints0 = 1 << spi_dma_chan;
     while (spi_is_busy(SPI_PORT));
     gpio_put(CSN, 1);
     xHigherPriorityTaskWoken = pdFALSE;
     xSemaphoreGiveFromISR(dma_sema, &xHigherPriorityTaskWoken);
     gpio_put(PICO_DEFAULT_LED_PIN, 0);
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+void __isr adc_dma_callback(void) {
+
+    dma_hw->ints1 = 1u << adc_dma_chan;
+
+    // Reload transfer count and restart DMA.
+    dma_channel_set_trans_count(
+        adc_dma_chan,
+        0xFFFFFFFF,
+        true
+    );
 }
 
 // SETUP FUNCS
@@ -733,25 +486,142 @@ void gpio_setup(void) {
     gpio_put(RESET, 1);
     sleep_ms(100);
 }
-
-void dma_init(void) {
-    dma_tx_chan = dma_claim_unused_channel(true);
-    dma_channel_config c = dma_channel_get_default_config(dma_tx_chan);
+void spi_dma_init(void) {
+    spi_dma_chan = dma_claim_unused_channel(true);
+    dma_channel_config c = dma_channel_get_default_config(spi_dma_chan);
     channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
     channel_config_set_dreq(&c, spi_get_dreq(SPI_PORT, true));
     channel_config_set_read_increment(&c, true);
     channel_config_set_write_increment(&c, false);
-    dma_channel_set_irq0_enabled(dma_tx_chan, true);
-    irq_set_exclusive_handler(DMA_IRQ_0, dma_callback);
+    dma_channel_set_irq0_enabled(spi_dma_chan, true);
+    irq_set_exclusive_handler(DMA_IRQ_0, spi_dma_callback);
     irq_set_enabled(DMA_IRQ_0, true);
     dma_channel_configure(
-        dma_tx_chan, &c,
+        spi_dma_chan, &c,
         &spi_get_hw(SPI_PORT)->dr,
         NULL, 0, false
     );
 
     dma_sema = xSemaphoreCreateBinary();
     configASSERT(dma_sema != NULL);
+}
+void adc_dma_init(void) {
+    adc_init();
+    adc_gpio_init(ADC_PIN);
+    adc_select_input(ADC_CHANNEL);
+
+    adc_fifo_drain();
+
+    adc_fifo_setup(
+        true,   // Enable FIFO
+        true,   // Enable DMA DREQ
+        1,      // DREQ threshold: 1 sample
+        false,  // No error bit
+        false   // Keep full 12-bit samples
+    );
+
+    float clkdiv = (48000000.0f / SAMPLE_RATE) - 1.0f;
+    adc_set_clkdiv(clkdiv);
+
+    adc_dma_chan = dma_claim_unused_channel(true);
+    dma_channel_config c = dma_channel_get_default_config(adc_dma_chan);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_16);
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_write_increment(&c, true);
+    channel_config_set_dreq(&c, DREQ_ADC);
+    // Hardware circular addressing on WRITE address.
+    // 10 bits = 1024 bytes = 512 uint16_t samples.
+    channel_config_set_ring(&c, true, ADC_RING_BITS);
+    dma_channel_set_irq1_enabled(adc_dma_chan, true);
+
+    irq_set_exclusive_handler(DMA_IRQ_1, adc_dma_callback);
+    irq_set_enabled(DMA_IRQ_1, true);
+
+    dma_channel_configure(
+        adc_dma_chan,
+        &c,
+        adc_ring,
+        &adc_hw->fifo,
+        0xFFFFFFFF,
+        true
+    );
+
+    adc_run(true);
+}
+void drum_buffer_init(void) {
+    const float kick_times[] = {
+        0.0f, 0.45f, 0.85f, 1.0f, 1.45f, 1.75f
+    };
+
+    const float snare_times[] = {
+        0.30f, 1.15f, 1.55f
+    };
+
+    const float hat_times[] = {
+        0.15f, 0.40f, 0.65f, 0.95f,
+        1.25f, 1.50f, 1.75f, 1.90f
+    };
+
+    uint32_t noise_state = 12345;
+
+    for (int i = 0; i < DRUM_BUFFER_SIZE; i++) {
+        float t = (float)i / SAMPLE_RATE;
+        float sample = 0.0f;
+
+        // KICK: original descending pitch, louder.
+        for (int j = 0; j < 6; j++) {
+            float age = t - kick_times[j];
+
+            if (age >= 0.0f && age < 0.22f) {
+                float phase = 2.0f * M_PI *
+                    (55.0f * age +
+                     2.5f * (1.0f - expf(-25.0f * age)));
+
+                float envelope = expf(-20.0f * age);
+
+                sample += sinf(phase) * envelope * 90.0f;
+            }
+        }
+
+        // SNARE: original tonal/noise balance, louder.
+        for (int j = 0; j < 3; j++) {
+            float age = t - snare_times[j];
+
+            if (age >= 0.0f && age < 0.16f) {
+                float envelope = expf(-25.0f * age);
+
+                float tone = sinf(2.0f * M_PI * 190.0f * age)
+                           * envelope * 45.0f;
+
+                noise_state ^= noise_state << 13;
+                noise_state ^= noise_state >> 17;
+                noise_state ^= noise_state << 5;
+
+                float noise = ((float)(noise_state & 0xFFFF)
+                              / 32767.5f) - 1.0f;
+
+                sample += tone + noise * envelope * 7.0f;
+            }
+        }
+
+        // HI-HAT: original short tone, slightly louder.
+        for (int j = 0; j < 8; j++) {
+            float age = t - hat_times[j];
+
+            if (age >= 0.0f && age < 0.055f) {
+                float envelope = expf(-65.0f * age);
+
+                sample += sinf(2.0f * M_PI * 3500.0f * age)
+                        * envelope * 14.0f;
+            }
+        }
+
+        // Clamp to signed 8-bit range.
+        if (sample > 127.0f) sample = 127.0f;
+        if (sample < -128.0f) sample = -128.0f;
+
+        drum_buffer[i] = (int8_t)sample;
+    }
 }
 
 // SPI DISPLAY HELPER FUNCS
@@ -766,32 +636,29 @@ void set_address_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
 
     send_command(0x2C);
 }
-
 void send_command(uint8_t cmd) {
     gpio_put(DC, 0);
     gpio_put(CSN, 0);
     spi_write_blocking(SPI_PORT, &cmd, 1);
     gpio_put(CSN, 1);
 }
-
 void send_data(uint8_t* data, size_t length) {
     gpio_put(DC, 1);
     gpio_put(CSN, 0);
     spi_write_blocking(SPI_PORT, data, length);
     gpio_put(CSN, 1);
 }
-
 void write_frame_buffer(uint8_t frame_buffer[WIDTH][HEIGHT][BYTES_PER_PIXEL]) {
     int status = xSemaphoreTake(spi_mtx, portMAX_DELAY);
     configASSERT(status == pdTRUE);
 
     set_address_window(0, 0, 127, 159);
     gpio_put(DC, 1);
-    dma_channel_set_read_addr(dma_tx_chan, frame_buffer, false);
-    dma_channel_set_trans_count(dma_tx_chan, 128 * 160 * 2, false);
+    dma_channel_set_read_addr(spi_dma_chan, frame_buffer, false);
+    dma_channel_set_trans_count(spi_dma_chan, 128 * 160 * 2, false);
     gpio_put(CSN, 0);
     gpio_put(PICO_DEFAULT_LED_PIN, 1);
-    dma_channel_start(dma_tx_chan);
+    dma_channel_start(spi_dma_chan);
 
     xSemaphoreTake(dma_sema, portMAX_DELAY);
     xSemaphoreGive(spi_mtx);
@@ -806,7 +673,6 @@ void draw_pixel(point_t point, uint16_t val, uint8_t dst_buf[WIDTH][HEIGHT][BYTE
         dst_buf[x][y][1] = (uint8_t)(val & 0xFF);
     }
 }
-
 void draw_line(point_t p0, point_t p1, uint8_t dst_buf[WIDTH][HEIGHT][BYTES_PER_PIXEL], uint16_t val) {
     int16_t x0 = p0.x, y0 = p0.y;
     int16_t x1 = p1.x, y1 = p1.y;
@@ -842,7 +708,6 @@ point3d_t rotate3d_x(point3d_t p3, float theta) {
         p3.y * s + p3.z * c
     };
 }
-
 point3d_t rotate3d_y(point3d_t p3, float theta) {
     float c = cosf(theta);
     float s = sinf(theta);
@@ -852,7 +717,6 @@ point3d_t rotate3d_y(point3d_t p3, float theta) {
         -p3.x * s + p3.z * c
     };
 }
-
 point3d_t rotate3d_z(point3d_t p3, float theta) {
     float c = cosf(theta);
     float s = sinf(theta);
